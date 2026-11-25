@@ -24,6 +24,7 @@ Para começar rápido, veja o [README](README.md). Aqui está o "por dentro".
 13. [Colocando no robô real (checklist)](#13-colocando-no-robô-real-checklist)
 14. [Solução de problemas](#14-solução-de-problemas)
 15. [Próximos passos sugeridos](#15-próximos-passos-sugeridos)
+16. [Seguir uma pessoa ("José, me siga")](#16-seguir-uma-pessoa-josé-me-siga)
 
 ---
 
@@ -83,7 +84,9 @@ flowchart LR
             RC["RobotController"]
             SM["SensorManager"]
             YOLO["MultiCameraTracker (YOLO)"]
+            FOL["FollowController<br/>(person_follow.py)"]
         end
+        VP["verpessoa<br/>person_following.ras.bridge<br/>YOLO + ByteTrack + OSNet ReID"]
     end
 
     UI <-- "WebSocket JSON" --> WS
@@ -92,6 +95,8 @@ flowchart LR
     PER --> DET
     PER --> YOLO
     WS --> NAV --> RC
+    WS <-- "follow_frame / follow_observation" --> VP
+    WS --> FOL --> RC
     SM --> C270["Câmera C270"]
     SM --> LIDAR["LiDAR 2D<br/>LD06 / RPLIDAR"]
     SM --> D435["RealSense D435<br/>cor + profundidade"]
@@ -104,7 +109,8 @@ O ciclo principal roda **10 vezes por segundo**:
 2. Calcula os obstáculos (setores esquerda/centro/direita e o corredor à frente).
 3. Se o YOLO estiver ligado, detecta objetos e mede a distância deles.
 4. Se o modo autônomo estiver ligado, o navegador decide o movimento e o `RobotController` manda para o Arduino.
-5. Tudo é enviado ao navegador numa mensagem `sensor_data`.
+5. Se o "me siga" estiver ligado, o `FollowController` decide pela última observação do verpessoa (seção 16).
+6. Tudo é enviado ao navegador numa mensagem `sensor_data`.
 
 Os comandos manuais (botões, WASD) vão do navegador para o backend e direto para o Arduino, sem esperar o ciclo. Comandos de voz (navegador ou José) viram um movimento curto com parada automática.
 
@@ -214,18 +220,22 @@ ras-2.0/
 │   ├── sensors.py                    # C270, D435, LD06, RPLIDAR
 │   ├── simulator.py                  # mundo simulado e sensores falsos
 │   ├── robot_tracking_system.py      # YOLO + Kalman
+│   ├── person_follow.py              # "José, me siga": controlador e conversa com o verpessoa (seção 16)
 │   ├── requirements.txt
 │   ├── yolov8n.pt                    # modelo YOLO (fora do git; baixado sozinho se faltar)
 │   └── tests/
 │       ├── test_lidar_protocols.py
 │       ├── test_navigation.py
 │       ├── test_server.py
+│       ├── test_person_follow.py
 │       └── test_yolo.py
 └── frontend/
     ├── package.json, vite.config.ts, tailwind.config.ts, ...
     └── src/
         ├── pages/Index.tsx           # painel principal
         ├── pages/TabletStatus.tsx    # carinha do tablet
+        ├── pages/VerPessoa.tsx       # tela "Ver pessoa" (/pessoa): quem o verpessoa vê e quem está travado
+        ├── lib/personFollow.ts       # tipos e estado do "ver pessoa" / "me siga"
         ├── lib/ws.ts                 # endereço do backend
         ├── lib/drive.ts              # teclado numérico (7 8 9 / 4 5 6 / 1 2 3), velocidade 60-100; só manda a tecla
         ├── lib/voiceCommands.ts      # vocabulário de voz (o mesmo do José)
@@ -234,6 +244,9 @@ ras-2.0/
             ├── Lidar2DView.tsx       # mapa de pontos do LiDAR 2D (com tela de espera)
             ├── (pages/Controle.tsx)  # controle do celular (/controle, porta 8100)
             ├── CameraPanel.tsx       # C270 e D435 + caixas do YOLO
+            ├── PersonView.tsx        # quadro analisado pelo verpessoa + caixas (amarelo = pessoas, verde = alvo)
+            ├── PersonFollowCard.tsx  # card "Ver pessoa" do painel
+            ├── PersonFollowControls.tsx  # botões Me siga / Só travar / Parar de seguir
             ├── ObstaclePanel.tsx     # distâncias por setor (chão e altura)
             ├── AutonomousControl.tsx
             ├── DirectionalControl.tsx
@@ -259,6 +272,7 @@ Arquivo principal: `backend/robot_autonomous_control.py`.
 | `ObjectTracker` | Tracker "básico" por profundidade (só com a D435), código original |
 | `AutonomousNavigator` | Máquina de estados da navegação (seção 7) |
 | `RobotController` | Conexão serial com o Arduino (ou o Arduino simulado), comandos de movimento |
+| `FollowSession` / `FollowController` | `person_follow.py`: conexão com o verpessoa, quadros enviados, última observação e a decisão do "me siga" (seção 16) |
 | `WebSocketServer` | Recebe comandos do navegador, roda o ciclo de sensores e envia `sensor_data` |
 | `build_system()` | Monta tudo a partir das opções de linha de comando |
 
@@ -274,7 +288,8 @@ Arquivo principal: `backend/robot_autonomous_control.py`.
 
 - Ao desligar o modo autônomo → `stop`.
 - Ao desconectar o Arduino → `0,0,0` antes de fechar a porta.
-- Quando **todos** os navegadores fecham → modo autônomo desligado e `stop`.
+- Quando **todos** os navegadores fecham → modo autônomo desligado e `stop` (o processo do verpessoa não conta como navegador).
+- "Me siga": observação velha, pessoa não confirmada, obstáculo no corredor ou o verpessoa caindo → `stop` (seção 16).
 - Ao encerrar o backend (`Ctrl+C` ou `SIGTERM`) → `stop`.
 - Valores de motor sempre limitados a `-255..255` antes de enviar.
 - A porta do LiDAR é removida da lista de portas do Arduino, para não ser escolhida por engano.
@@ -535,6 +550,10 @@ Endereço: `ws://<host>:8765`. Todas as mensagens são JSON com um campo `type`.
 | `get_calibration` / `set_calibration` / `reset_calibration` | `ganhos[3]`, `correcao_lateral`, `correcao_giro` | Calibração dos motores ao vivo; o backend responde `calibration` (e `calibration_error` se recusar, ex.: mais de 2:1 entre motores) |
 | `move` com `soft: true` | `m1, m2, m3 = 0, soft` | Soltou o botão: o robô freia (ABS, `BRAKE_S` = 1 s, cai a `BRAKE_FACTOR` = metade) e para. Sem `soft`, `0,0,0` corta na hora. Mudar de direção durante um movimento também freia antes de virar |
 | `robot_face_heartbeat` | — | Marca o tablet como conectado (expira em 5 s) |
+| `follow` | `action: "start"`, `move` | "Me siga": trava na pessoa mais perto do centro da imagem (troca se já seguia outra). `move: false` = só trava e mostra |
+| `follow` | `action: "stop"` | Larga a pessoa e para |
+| `follow_view` | `enabled` | Esta tela quer ver a pessoa: o verpessoa analisa quadros mesmo sem estar seguindo. Com `set_lite`, o `follow_image` continua chegando |
+| `voice_command` | `command: "me_segue"` | O mesmo que `follow` + `start`; responde `status: "no_follower"` se o verpessoa não estiver rodando |
 
 ### Do backend para o navegador
 
@@ -548,6 +567,7 @@ Endereço: `ws://<host>:8765`. Todas as mensagens são JSON com um campo `type`.
 | `autonomous_status` | `enabled` |
 | `yolo_status` | `enabled`, `error?`, `initial?` |
 | `sensor_data` | ver abaixo, 10 vezes por segundo |
+| `follow_status` | `follower`, `enabled`, `move`, `state`, `event?` (`locking`, `locked`, `no_person`, `lost`, `stopped`, `voice_stop`, `manual`, `follower_online`, `follower_offline`), `reason?`, `target_generation?`, `initial?` |
 
 ### Campos de `sensor_data`
 
@@ -566,6 +586,8 @@ Endereço: `ws://<host>:8765`. Todas as mensagens são JSON com um campo `type`.
 | `tracked_objects` | com YOLO ou D435 | lista de `{id, bbox: {x,y,w,h}, centroid: {x,y}, class_name, confidence, camera, depth, position_3d}` |
 | `navigation_status` | modo autônomo | `{active, direction, speed, reason, detection: {mode, sensor, obstacles, distances}}`; ao desligar vem `{active: false}` |
 | `navigation` | modo autônomo | igual a `navigation_status` (mantido por compatibilidade) |
+| `person_follow` | verpessoa conectado ou tela vendo | `{follower, enabled, move, state, confirmed, target_generation, identity_score, target: {bbox, bearing_rad, distance_m, distance_source}, candidates: [{track_id, bbox, confidence, target, distance_m}], action: {direction, level, reason}, fps, age_ms, frame_id, width, height}` |
+| `follow_image` | quadro novo analisado | JPEG (base64) do quadro exato a que as caixas do `person_follow` se referem |
 
 ### Exemplo: controlar o robô por um script
 
@@ -614,6 +636,7 @@ Ou só o backend: `cd backend && ~/L515/bin/python -m unittest discover -s tests
 | `test_lidar_protocols.py` | Tabela CRC do LD06 (confere com o datasheet), pacotes com lixo/cortados/CRC errado, volta passando por 0°; amostras do RPLIDAR e ressincronização; conversão de ângulos (horário → robô, offset, flip, leituras inválidas) |
 | `test_navigation.py` | Setores do LiDAR, corredor, junção de sensores, altura e tracker da D435 (profundidade sintética), decisões do navegador, Arduino simulado igual ao `.ino`, direções dos comandos; **teste em malha fechada**: o navegador dirige o robô simulado por 3 minutos partindo de 3 pontos diferentes — precisa andar, explorar e **não bater nenhuma vez** |
 | `test_server.py` | Sobe o backend `--sim` de verdade e conversa por WebSocket com as mesmas mensagens do frontend: estado inicial, imagem JPEG válida, LiDAR, direção manual (o robô anda para onde aponta), modo autônomo e parada de emergência, desconectar/reconectar o Arduino, porta inexistente, mensagens inválidas, tablet, parada ao fechar o navegador |
+| `test_person_follow.py` | Controlador do "me siga" (gira em pulsos, histerese da distância, travas, procura) e o backend `--sim` com um verpessoa de mentira: o robô vira, anda até ~1,2 m da "pessoa" do simulador e para; para sozinho se o verpessoa trava ou cai; manual assume; "só travar" não anda; a tela recebe o quadro analisado |
 | `test_yolo.py` | YOLO de verdade na foto de exemplo do ultralytics (ônibus com pessoas), com câmera sem profundidade: as pessoas recebem a distância do LiDAR certa conforme o lado da imagem |
 | frontend | `tsc` (tipos) e `vite build` |
 
@@ -669,6 +692,10 @@ Resultado atual: **29 testes OK** e frontend compilando.
 | YOLO demora para ligar | Normal na primeira vez (carrega o modelo); se `yolov8n.pt` faltar, o ultralytics baixa (precisa de internet) |
 | Tablet não conecta | `./start.sh --lan` e abrir `http://<ip>:8080/tablet` na mesma rede |
 | Porta 8080 ocupada | Outro `start.sh`/Vite rodando: feche-o (`pkill -f vite`) |
+| "Me siga" responde "verpessoa não está rodando" | Suba com `./start.sh --seguir` (seção 16) e espere "verpessoa conectado" no terminal |
+| "Ninguém para seguir" | Ninguém confirmado na imagem: fique de frente para a câmera, perto da linha tracejada do centro |
+| Robô vira de um lado para o outro ao seguir | `--follow-turn-rate` alto demais para o robô: diminua (ex.: `60`) |
+| Distância "sem medida" | O LiDAR não pegou a pessoa dentro da caixa: confira `--lidar-offset`, ou use a D435 (`--follow-camera realsense`) |
 | Robô gira sem parar no autônomo | Algo (ou o próprio robô/suporte) aparece no corredor do LiDAR; veja no radar se há pontos colados no centro e, se for o chassi, aumente o filtro mínimo ou ajuste a montagem |
 
 ---
@@ -680,3 +707,62 @@ Resultado atual: **29 testes OK** e frontend compilando.
 - **Mapa (SLAM)** com o LiDAR 2D, por exemplo com ROS 2 (já existe `~/ros2_ws`) ou uma biblioteca Python como BreezySLAM.
 - **Odometria**: encoders nas rodas permitiriam saber a posição real do robô (hoje só o simulador sabe).
 - **Ajuste fino da navegação** com o robô real: `safe_distance`, velocidades de giro e `corridor_half_width`.
+
+---
+
+## 16. Seguir uma pessoa ("José, me siga")
+
+A pessoa é reconhecida pelo projeto **verpessoa** (`person_following`, de frente e de costas), que roda num processo
+separado, no venv dele, e se conecta neste backend como mais um cliente WebSocket (como o José). O backend continua
+dono dos sensores e dos motores: ele manda a imagem e o LiDAR, recebe onde está a pessoa e decide o movimento.
+
+```
+câmera + LiDAR ──follow_frame──▶ verpessoa ──follow_observation──▶ FollowController ──▶ Arduino
+(backend)                        YOLO + ByteTrack + OSNet ReID       (backend)
+```
+
+### O que vem do verpessoa
+
+- **Detecção** (YOLOv8n) e **rastreamento** (ByteTrack) das pessoas na imagem.
+- **Identidade (ReID, OSNet)**: no "me siga" ele guarda a aparência da pessoa travada e vai juntando vistas novas
+  (de lado, de costas) enquanto ela continua no mesmo rastro. Se ela sai da imagem e volta, é reconhecida pela
+  aparência; outra pessoa parecida demais (margem de ambiguidade) não é aceita.
+- **Estados**: `NO_TARGET` → `TRACKING` → `TEMPORARILY_LOST` / `SEARCHING` → `LOST` (60 s sem vê-la). Em `LOST` o
+  backend larga a pessoa e é preciso pedir "me siga" de novo.
+- **Distância**: pela D435 (profundidade) quando ela é a câmera do "me siga"; senão, pelos pontos do LiDAR que caem
+  dentro da caixa da pessoa (o grupo mais perto, normalmente as pernas).
+
+Só um quadro por vez vai para o verpessoa (ele pede o próximo com `follow_ready`): na CPU ele analisa uns 3 a 9
+quadros por segundo, e um quadro nunca fica esperando na fila.
+
+### O que o backend decide (`person_follow.py`)
+
+| Situação | Movimento |
+|----------|-----------|
+| Pessoa travada mais de 12° para o lado | Gira **um pulso** do tamanho do ângulo (`--follow-turn-rate` graus/s), para e espera uma imagem tirada depois de parar |
+| De frente, mais longe que `--follow-distance` + 0,25 m | Anda para frente (nível 60, até 80 quando longe) até `--follow-distance` (1,2 m) |
+| Sem distância medida | Só gira para ela; não avança |
+| Algo no corredor à frente a menos de 0,45 m (LiDAR/D435) | Não anda |
+| Observação com mais de 1 s (verpessoa travou/caiu) | Para |
+| Perdeu a pessoa pela borda da imagem | Procura girando de 30° em 30° para aquele lado, até 180°, e espera |
+| `LOST`, "pare", PARAR, controle manual, modo autônomo | Larga a pessoa e para |
+
+Os pulsos existem porque a imagem chega atrasada (~0,1-0,3 s): girar direto olhando uma imagem velha faz o robô
+passar do ponto e ficar oscilando.
+
+### Ligar
+
+Uma vez, no projeto verpessoa (ele precisa estar ao lado do `ras-2.0`, ou em `RAS_VERPESSOA_DIR`): crie o `.venv`
+e baixe os modelos como no README dele (`python tools/prepare_model_assets.py`). Depois:
+
+```bash
+./start.sh --seguir --voz
+```
+
+| Opção do backend | Padrão | Para quê |
+|------------------|--------|----------|
+| `--follow-camera` | `auto` | `auto`/`camera`: a C270 com o LiDAR; `realsense`: a D435 com a profundidade |
+| `--follow-distance` | `1.2` | Distância (m) em que o robô para |
+| `--follow-turn-rate` | `90` (no `--sim`, o do simulador) | Graus/s que o robô gira no nível 60 |
+| `--camera-height-above-lidar` | `0` | Altura (m) da câmera acima do plano do LiDAR |
+| `--camera-forward-of-lidar` | `0` | Quanto (m) a câmera está à frente do LiDAR |

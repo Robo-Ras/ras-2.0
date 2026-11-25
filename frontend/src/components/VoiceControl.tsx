@@ -15,6 +15,7 @@ const STATUS_TEXT: Record<string, string> = {
   ok: 'executado',
   no_robot: 'Arduino desconectado',
   not_implemented: 'ainda não implementado no robô',
+  no_follower: 'o reconhecimento de pessoas (verpessoa) não está rodando: ./start.sh --seguir',
   duplicate: 'o outro reconhecedor (José) chegou primeiro',
   unknown: 'desconhecido pelo backend',
 };
@@ -278,7 +279,7 @@ const VoiceControl = ({ onVoiceCommand, lastVoiceEvent, isConnected }: VoiceCont
         )}
 
         <p className="text-xs text-muted-foreground">
-          "José, frente" · "José, trás" · "José, direita" · "José, esquerda" · "José, gira" · <span className="font-semibold">"pare"</span>
+          "José, frente" · "José, trás" · "José, direita" · "José, esquerda" · "José, gira" · "José, me siga" · <span className="font-semibold">"pare"</span>
         </p>
       </CardContent>
     </Card>

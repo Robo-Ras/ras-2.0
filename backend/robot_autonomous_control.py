@@ -28,6 +28,7 @@ import websockets
 from scipy.spatial import distance
 
 import kinematics
+import person_follow
 import sensors
 
 SIM_PORT = 'SIM'
@@ -51,7 +52,7 @@ VOICE_MOVES = {
 # o outro, dentro desta janela, é ignorado (senão o robô andaria duas vezes). 'parar' nunca é ignorado.
 VOICE_DEDUP_S = 1.5
 # O que o modo "leve" (celular) não recebe do sensor_data: imagens e nuvem de pontos
-LITE_DROPPED_KEYS = ('camera_image', 'realsense_image', 'lidar_scan')
+LITE_DROPPED_KEYS = ('camera_image', 'realsense_image', 'lidar_scan', 'follow_image')
 
 # Freio suave ("ABS"): ao terminar um movimento ou trocar de direção, em BRAKE_S segundos a velocidade cai
 # para BRAKE_FACTOR (metade) e só então o robô para. Parada de emergência (PARAR, "pare", celular sem sinal) corta na hora.
@@ -69,7 +70,9 @@ REPEAT_REFRESH_S = 0.5
 # Controle por toque (celular): o comando precisa ser renovado a cada < HOLD_TIMEOUT_S
 HOLD_TIMEOUT_S = 0.6
 # Reconhecidos, mas ainda sem comportamento no backend (só aparecem na interface)
-VOICE_PENDING = {'me_segue', 'lado_direito', 'lado_esquerdo'}
+VOICE_PENDING = {'lado_direito', 'lado_esquerdo'}
+# Mensagens do processo do verpessoa (seguir pessoa) e das telas que mostram a pessoa: tratadas fora do process_command
+FOLLOW_MESSAGES = ('follow_hello', 'follow_ready', 'follow_observation', 'follow_view')
 
 
 class ObjectTracker:
@@ -632,11 +635,14 @@ def scan_to_message(scan, max_points=360):
 class WebSocketServer:
     """Servidor WebSocket para comunicação com interface web"""
 
-    def __init__(self, robot_controller, sensor_manager, obstacle_detector, navigator):
+    def __init__(self, robot_controller, sensor_manager, obstacle_detector, navigator, follow=None):
         self.robot = robot_controller
         self.sensors = sensor_manager
         self.detector = obstacle_detector
         self.navigator = navigator
+        # "Me siga": a pessoa é reconhecida pelo processo do verpessoa (person_follow.py explica o fluxo)
+        self.follow = follow or person_follow.FollowSession()
+        self._pulse_end_scheduled = None
 
         # YOLO é carregado só quando ligado na interface
         self.yolo_tracker = None
@@ -675,6 +681,7 @@ class WebSocketServer:
             {'type': 'autonomous_status', 'enabled': self.autonomous_mode},
             {'type': 'yolo_status', 'enabled': self.use_yolo, 'initial': True},
             self.calibration_message(),
+            self.follow.status_message(initial=True),
         ):
             await websocket.send(json.dumps(message))
 
@@ -683,35 +690,50 @@ class WebSocketServer:
         self.clients.discard(websocket)
         self.lite_clients.discard(websocket)
         self.lite_camera.discard(websocket)
+        self.follow.viewers.discard(websocket)
         print(f"✗ Cliente desconectado. Total: {len(self.clients)}")
-        if not self.clients:
-            # Ninguém mais controlando: por segurança para o robô
+        if websocket is self.follow.ws:
+            was_following = self.follow.enabled
+            self.follow.detach()
+            print("✗ verpessoa (seguir pessoa) desconectado")
+            if was_following:
+                await self.stop_following('follower_offline', clear=False)
+            else:
+                await self.send_to_all(self.follow.status_message('follower_offline'))
+        if not any(client is not self.follow.ws for client in self.clients):
+            # Ninguém mais controlando (o verpessoa não conta): por segurança para o robô
             self.cancel_brake()
             self.autonomous_mode = False
+            if self.follow.enabled:
+                await self.stop_following('no_clients')
             self.robot.move('stop', 0)
             self.robot_moving = False
 
     async def send_to_all(self, message):
-        """Envia mensagem para todos os clientes"""
-        if self.clients:
-            payload = json.dumps(message, default=_json_default)
-            lite_payload = lite_camera_payload = payload
-            if self.lite_clients and message.get('type') == 'sensor_data':
-                lite_payload = json.dumps(
-                    {k: v for k, v in message.items() if k not in LITE_DROPPED_KEYS}, default=_json_default)
-                lite_camera_payload = json.dumps(
-                    {k: v for k, v in message.items() if k not in LITE_DROPPED_KEYS or k == 'camera_image'},
-                    default=_json_default)
+        """Envia mensagem para todos os clientes (menos o verpessoa, que só recebe o que é dele)"""
+        clients = [client for client in list(self.clients) if client is not self.follow.ws]
+        if not clients:
+            return
+        sensor_data = message.get('type') == 'sensor_data'
+        payloads = {}
 
-            def payload_for(client):
-                if client in self.lite_camera:
-                    return lite_camera_payload
-                return lite_payload if client in self.lite_clients else payload
+        def payload_for(client):
+            # Modo leve (celular, tela "Ver pessoa"): sem imagens nem LiDAR; camera=true mantém a câmera principal,
+            # e quem está vendo a pessoa mantém a imagem analisada pelo verpessoa
+            if sensor_data and client in self.lite_clients:
+                key = ('lite', client in self.lite_camera, client in self.follow.viewers)
+            else:
+                key = 'full'
+            if key not in payloads:
+                data = message
+                if key != 'full':
+                    _, camera, viewer = key
+                    data = {k: v for k, v in message.items() if k not in LITE_DROPPED_KEYS
+                            or (camera and k == 'camera_image') or (viewer and k == 'follow_image')}
+                payloads[key] = json.dumps(data, default=_json_default)
+            return payloads[key]
 
-            await asyncio.gather(
-                *[client.send(payload_for(client)) for client in list(self.clients)],
-                return_exceptions=True
-            )
+        await asyncio.gather(*[client.send(payload_for(client)) for client in clients], return_exceptions=True)
 
     async def handle_client(self, websocket):
         """Gerencia comunicação com cliente"""
@@ -723,11 +745,16 @@ class WebSocketServer:
                 except json.JSONDecodeError:
                     print(f"⚠ Mensagem inválida ignorada: {message[:80]!r}")
                     continue
+                if not isinstance(data, dict):
+                    continue
                 if data.get('type') == 'set_lite':
                     enabled = data.get('enabled', True)
                     (self.lite_clients.add if enabled else self.lite_clients.discard)(websocket)
                     # camera=true: continua recebendo só a imagem da câmera principal (preview do celular)
                     (self.lite_camera.add if enabled and data.get('camera') else self.lite_camera.discard)(websocket)
+                    continue
+                if data.get('type') in FOLLOW_MESSAGES:
+                    await self.handle_follow_message(websocket, data)
                     continue
                 await self.process_command(data)
         except websockets.ConnectionClosed:
@@ -790,6 +817,8 @@ class WebSocketServer:
         elif cmd_type == 'disconnect_serial':
             self.cancel_brake()
             self.autonomous_mode = False
+            if self.follow.enabled:
+                await self.stop_following('stopped')
             self.robot.disconnect()
             self.robot_moving = False
             await self.send_to_all({'type': 'serial_status', 'connected': False, 'port': None})
@@ -798,14 +827,27 @@ class WebSocketServer:
         elif cmd_type == 'voice_command':
             await self.handle_voice_command(data.get('command'), data.get('text', ''), data.get('source', 'browser'))
 
+        elif cmd_type == 'follow':
+            # Tela "Ver pessoa" / painel: {action: 'start', move: true|false} trava na pessoa do centro; 'stop' larga
+            if data.get('action') == 'start':
+                await self.start_following(move=data.get('move', True) is not False, source='panel')
+            elif data.get('action') == 'stop':
+                await self.stop_following('stopped')
+
         elif cmd_type == 'move':
             self.cancel_voice_move()
             now = asyncio.get_running_loop().time()
             if 'm1' in data and 'm2' in data and 'm3' in data:
-                self.manual_move((int(data['m1']), int(data['m2']), int(data['m3'])),
-                                 soft=bool(data.get('soft')), hold=bool(data.get('hold')), now=now)
+                vec = (int(data['m1']), int(data['m2']), int(data['m3']))
+                if self.follow.enabled:
+                    if not any(vec) and data.get('soft'):
+                        return  # soltou um botão: o "me siga" continua (sem freio por cima dele)
+                    await self.stop_following('manual')  # o controle manual (ou o PARAR) assume
+                self.manual_move(vec, soft=bool(data.get('soft')), hold=bool(data.get('hold')), now=now)
             else:
                 direction = data.get('direction')
+                if self.follow.enabled:
+                    await self.stop_following('manual')
                 self.cancel_brake()
                 self.robot.move(direction, data.get('speed', 150))
                 is_moving = direction != 'stop'
@@ -825,6 +867,11 @@ class WebSocketServer:
             except (KeyError, ValueError, TypeError):
                 print(f"⚠ drive ignorado (tecla inválida): {data.get('key')!r}")
                 return
+            # Soltar o botão do celular (5 com soft) não larga a pessoa; andar ou apertar PARAR/5, sim
+            if self.follow.enabled:
+                if not any(vec) and data.get('soft'):
+                    return
+                await self.stop_following('manual')
             self.manual_move(vec, soft=bool(data.get('soft')), hold=bool(data.get('hold')), now=now)
 
         elif cmd_type == 'get_calibration':
@@ -886,6 +933,8 @@ class WebSocketServer:
             self.hold_deadline = None
             self.cancel_brake()
             self.cancel_voice_move()
+            if self.follow.enabled:
+                await self.stop_following('stopped')  # ligar o autônomo ou a parada de emergência largam a pessoa
             self.autonomous_mode = data.get('enabled', False)
             if 'speed' in data:
                 self.navigator.base_speed = data['speed']
@@ -1003,7 +1052,7 @@ class WebSocketServer:
         """Executa um comando de voz e avisa todas as interfaces"""
         print(f"🎙️ COMANDO DE VOZ ({source}): {command} | \"{text}\"")
         now = asyncio.get_running_loop().time()
-        if command in VOICE_MOVES and now - self.voice_last_move < VOICE_DEDUP_S:
+        if (command in VOICE_MOVES or command == 'me_segue') and now - self.voice_last_move < VOICE_DEDUP_S:
             print(f"   ↳ ignorado: outro reconhecedor já mandou esse comando há {now - self.voice_last_move:.1f}s")
             await self.send_to_all({'type': 'voice_command', 'command': command, 'text': text,
                                     'source': source, 'status': 'duplicate', 'running': False})
@@ -1015,16 +1064,26 @@ class WebSocketServer:
         if command == 'parar':
             self.voice_last_move = -1e9  # depois de parar, um novo comando é aceito na hora
             self.autonomous_mode = False
+            if self.follow.enabled:
+                await self.stop_following('voice_stop')
             self.robot.move('stop', 0)
             self.robot_moving = False
             await self.send_to_all({'type': 'autonomous_status', 'enabled': False})
         elif command in ('autonomo', 'manual'):
             await self.process_command({'type': 'set_autonomous', 'enabled': command == 'autonomo'})
+        elif command == 'me_segue':
+            # "José, me siga": trava na pessoa mais perto do centro da câmera e anda atrás dela
+            self.voice_last_move = now
+            status = await self.start_following(move=True, source=source)
+            if status == 'ok' and not self.robot.is_connected():
+                status = 'no_robot'  # travou e mostra na tela, mas sem Arduino não anda
         elif command in VOICE_MOVES:
             if not self.robot.is_connected():
                 status = 'no_robot'
             else:
                 self.autonomous_mode = False
+                if self.follow.enabled:
+                    await self.stop_following('manual')
                 await self.send_to_all({'type': 'autonomous_status', 'enabled': False})
                 direction, seconds = VOICE_MOVES[command]
                 self.voice_last_move = now
@@ -1057,6 +1116,136 @@ class WebSocketServer:
         finally:
             await self.send_to_all({'type': 'voice_command_done', 'command': command})
 
+    # ---- Seguir pessoa ("José, me siga"), com o verpessoa ----
+
+    async def send_follower(self, message):
+        """Mensagem direta para o processo do verpessoa"""
+        ws = self.follow.ws
+        if ws is None:
+            return False
+        try:
+            await ws.send(json.dumps(message, default=_json_default))
+            return True
+        except Exception as e:
+            print(f"⚠ Falha ao falar com o verpessoa: {e}")
+            return False
+
+    async def handle_follow_message(self, websocket, data):
+        kind = data.get('type')
+        if kind == 'follow_view':
+            # Uma tela quer ver a pessoa: a percepção roda mesmo sem estar seguindo ninguém
+            (self.follow.viewers.add if data.get('enabled', True) else self.follow.viewers.discard)(websocket)
+            return
+        if kind == 'follow_hello':
+            if data.get('protocol') != person_follow.FOLLOW_PROTOCOL:
+                print(f"⚠ verpessoa com protocolo {data.get('protocol')!r} (esperado {person_follow.FOLLOW_PROTOCOL})")
+            previous = self.follow.ws
+            if previous is not None and previous is not websocket:
+                print("⚠ Outro verpessoa conectou: o anterior deixa de ser usado")
+                if self.follow.enabled:
+                    await self.stop_following('follower_offline', clear=False)
+            self.follow.attach(websocket, data)
+            print(f"✓ verpessoa conectado: {self.follow.info.get('device', '?')} {self.follow.info.get('models', '')}")
+            await self.send_to_all(self.follow.status_message('follower_online'))
+            return
+        if websocket is not self.follow.ws:
+            return  # só o verpessoa registrado manda as próximas
+        if kind == 'follow_ready':
+            self.follow.ready = True
+        elif kind == 'follow_observation':
+            for request, result in self.follow.handle_observation(data):
+                await self.follow_command_done(request, result)
+            obs = self.follow.observation
+            if self.follow.enabled and obs is not None and obs.state == 'LOST':
+                await self.stop_following('lost')  # passou do target.lost_timeout_s sem ver a pessoa
+
+    async def follow_command_done(self, request, result):
+        if request.get('action') != 'lock' or request.get('id') != self.follow.active_lock:
+            return
+        if result.get('applied'):
+            self.follow.locked_generation = result.get('target_generation')
+            print(f"🔒 Travado na pessoa #{self.follow.locked_generation}")
+            await self.send_to_all(self.follow.status_message('locked', target_generation=self.follow.locked_generation))
+        else:
+            reason = result.get('reason', '?')
+            print(f"✗ Não travou em ninguém ({reason})")
+            await self.stop_following('no_person', clear=False, reason=reason)
+
+    async def start_following(self, move=True, source='panel'):
+        """Trava na pessoa mais perto do centro da imagem (troca de pessoa se já seguia outra) e passa a segui-la"""
+        if not self.follow.connected:
+            print("✗ Seguir pessoa: o verpessoa não está rodando (./start.sh --seguir)")
+            await self.send_to_all(self.follow.status_message('follower_offline'))
+            return 'no_follower'
+        self.cancel_voice_move()
+        self.cancel_brake()
+        self.hold_deadline = None
+        if self.autonomous_mode:
+            self.autonomous_mode = False
+            await self.send_to_all({'type': 'autonomous_status', 'enabled': False})
+        self.robot.move('stop', 0)
+        self.robot_moving = False
+        command = self.follow.new_command('lock', move=move, source=source)
+        self.follow.active_lock = command['id']
+        self.follow.enabled = True
+        self.follow.move = move
+        self.follow.controller.reset()
+        self.follow.action = {'direction': 'stop', 'level': 0, 'reason': 'travando na pessoa'}
+        await self.send_follower(command)
+        print(f"👣 Seguir pessoa ({source}{'' if move else ', só travar'}): travando na pessoa do centro")
+        await self.send_to_all(self.follow.status_message('locking'))
+        return 'ok'
+
+    async def stop_following(self, event='stopped', clear=True, **extra):
+        """Larga a pessoa. Quem chamou por causa de outro comando (manual, autônomo) assume os motores depois."""
+        was_moving = self.follow.enabled and self.follow.move and any(self.robot.last_vec)
+        self.follow.enabled = False
+        self.follow.active_lock = None
+        self.follow.controller.reset()
+        self.follow.action = {'direction': 'stop', 'level': 0, 'reason': ''}
+        if was_moving:
+            self.robot.move('stop', 0)
+            self.robot_moving = False
+        if clear and self.follow.connected:
+            await self.send_follower(self.follow.new_command('clear'))
+        print(f"👣 Parou de seguir ({event})")
+        await self.send_to_all(self.follow.status_message(event, **extra))
+
+    def follow_step(self, message):
+        """Uma decisão do controlador (10 Hz) com os obstáculos desta volta do loop"""
+        now = time.monotonic()
+        obstacles = merge_obstacles(message.get('ground_obstacles'), message.get('height_obstacles'))
+        path = obstacles.get('path_distance') if obstacles else None
+        controller = self.follow.controller
+        direction, level, reason = controller.decide(now, self.follow.observation, path)
+        action = {'direction': direction, 'level': level, 'reason': reason}
+        would = person_follow.DIRECTION_LABEL.get(direction, direction)
+        if not self.follow.move:
+            action.update(direction='stop', level=0, reason=f'só travando ({reason}; andaria: {would})')
+        elif not self.robot.is_connected():
+            action['reason'] = f'Arduino desconectado (andaria: {would})'
+        else:
+            if direction == 'stop':
+                if any(self.robot.last_vec):
+                    self.robot.move('stop', 0)
+            else:
+                self.robot.move(direction, level)
+                self.last_move_time = asyncio.get_running_loop().time()
+            self.robot_moving = direction != 'stop'
+            # Pulso de giro: para exatamente no fim (o loop só volta daqui a 100 ms)
+            if controller.turn_direction and controller.turn_until != self._pulse_end_scheduled:
+                self._pulse_end_scheduled = controller.turn_until
+                asyncio.get_running_loop().call_later(
+                    max(0.0, controller.turn_until - now), self._end_turn_pulse, controller.turn_until)
+        self.follow.action = action
+
+    def _end_turn_pulse(self, turn_until):
+        controller = self.follow.controller
+        if self.follow.enabled and self.follow.move and controller.turn_until == turn_until \
+                and controller.turn_direction and any(self.robot.last_vec):
+            self.robot.move('stop', 0)
+            self.robot_moving = False
+
     async def set_yolo(self, enabled):
         if enabled and self.sensors.camera is None and self.sensors.realsense is None:
             await self.send_to_all({'type': 'yolo_status', 'enabled': False,
@@ -1086,6 +1275,16 @@ class WebSocketServer:
         message = {}
         frames = self.sensors.capture()
         scan = self.sensors.get_scan()
+
+        # Seguir pessoa: a imagem crua (antes das caixas do YOLO) vai para o verpessoa, só quando ele está livre
+        if self.follow.wants_frames():
+            try:
+                follow_frame = self.follow.build_frame(frames, scan)
+            except Exception as e:
+                print(f"⚠ Não consegui montar o quadro para o verpessoa: {e}")
+                follow_frame = None
+            if follow_frame is not None:
+                message['_follow_frame'] = follow_frame
 
         ground_obstacles = self.detector.analyze_scan(scan)
         if ground_obstacles:
@@ -1174,6 +1373,11 @@ class WebSocketServer:
                 }
                 message.update(await loop.run_in_executor(self.executor, self.perceive))
 
+                follow_frame = message.pop('_follow_frame', None)
+                if follow_frame is not None and self.follow.ready and self.follow.ws is not None:
+                    self.follow.ready = False  # o próximo só quando ele pedir (follow_ready)
+                    await self.send_follower(follow_frame)
+
                 # NAVEGAÇÃO AUTÔNOMA
                 if self.autonomous_mode and self.robot.is_connected():
                     obstacles = merge_obstacles(message.get('ground_obstacles'), message.get('height_obstacles'))
@@ -1204,6 +1408,15 @@ class WebSocketServer:
                 elif self.last_navigation:
                     self.last_navigation = None
                     message['navigation_status'] = {'active': False}
+
+                # SEGUIR PESSOA ("José, me siga")
+                if self.follow.enabled and not self.autonomous_mode:
+                    self.follow_step(message)
+                if self.follow.connected or self.follow.viewers:
+                    block, image = self.follow.ui_block(time.monotonic())
+                    message['person_follow'] = block
+                    if image is not None:
+                        message['follow_image'] = image
 
                 message['robot_moving'] = self.robot_moving
                 await self.send_to_all(message)
@@ -1301,11 +1514,28 @@ def build_system(args):
     robot = RobotController(sim_world=world)
     if lidar is not None and lidar.port and lidar.port != 'SIM':
         robot.reserved_ports.add(lidar.port)
-    server = WebSocketServer(robot, sensor_manager, ObstacleDetector(), AutonomousNavigator())
+    follow = person_follow.FollowSession(
+        person_follow.FollowParams(desired_distance=args.follow_distance, turn_rate_deg_s=follow_turn_rate(args)),
+        camera=args.follow_camera,
+        extrinsics={'camera_height_above_lidar_m': args.camera_height_above_lidar,
+                    'camera_forward_of_lidar_m': args.camera_forward_of_lidar},
+    )
+    server = WebSocketServer(robot, sensor_manager, ObstacleDetector(), AutonomousNavigator(), follow)
     if args.sim:
         server.persist_calibration = False  # mexer na calibração do simulador não toca no arquivo do robô
         server.default_calibration = kinematics.Calibration
     return server, world
+
+
+def follow_turn_rate(args):
+    """Quantos graus por segundo o robô gira no nível 60: o informado, ou o do simulador, ou o do robô real
+    (VOICE_MOVES: \"gira\" dá uma volta em 4 s)"""
+    if args.follow_turn_rate:
+        return args.follow_turn_rate
+    if args.sim:
+        from simulator import LEVEL60_ANGULAR_SPEED
+        return math.degrees(LEVEL60_ANGULAR_SPEED)
+    return 360.0 / VOICE_MOVES['gira'][1]
 
 
 def parse_args(argv=None):
@@ -1327,6 +1557,17 @@ def parse_args(argv=None):
     parser.add_argument('--lidar-flip', action='store_true', help="LiDAR montado de cabeça para baixo")
     parser.add_argument('--no-auto-connect', action='store_true',
                         help="não conecta o Arduino sozinho ao iniciar (no --sim, o simulado; no real, se houver uma única porta)")
+    follow = parser.add_argument_group('seguir pessoa ("José, me siga", com o verpessoa: ./start.sh --seguir)')
+    follow.add_argument('--follow-camera', choices=['auto', 'camera', 'realsense'], default='auto',
+                        help="câmera usada para reconhecer a pessoa: auto = a C270 (com o LiDAR), senão a D435 "
+                             "(com a profundidade); realsense = sempre a D435")
+    follow.add_argument('--follow-distance', type=float, default=1.2, help="distância (m) em que o robô para da pessoa")
+    follow.add_argument('--follow-turn-rate', type=float,
+                        help="graus/s que o robô gira no nível 60 (padrão: 90 no robô, o do simulador no --sim)")
+    follow.add_argument('--camera-height-above-lidar', type=float, default=0.0,
+                        help="altura (m) da câmera acima do plano do LiDAR, para projetar o LiDAR na imagem")
+    follow.add_argument('--camera-forward-of-lidar', type=float, default=0.0,
+                        help="quanto (m) a câmera está à frente do centro do LiDAR")
     return parser.parse_args(argv)
 
 

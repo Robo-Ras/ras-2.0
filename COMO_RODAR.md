@@ -9,6 +9,7 @@ Passo a passo para ligar o RAS 2.0 no notebook do robô. Detalhes de cada parte 
 | http://localhost:8080 | Painel de controle (câmera, LiDAR, joystick, modo autônomo, controle por voz do navegador) |
 | http://localhost:8080/tablet | Carinha de status do robô (vermelha, laranja ou verde) |
 | http://localhost:8090 | Rosto do assistente de voz José (só com `--voz`) |
+| http://localhost:8080/pessoa | Tela "Ver pessoa": quem o robô vê e em quem está travado (só com `--seguir`) |
 | ws://localhost:8765 | Backend (o navegador e o José falam com ele; não precisa abrir) |
 
 ## 1. Primeira vez (só uma vez por máquina)
@@ -67,6 +68,7 @@ Para andar o formato é **"José, \<comando\>"**, e não usa IA (só um dicioná
 | "José, **trás**" | Anda para trás 1,5 s |
 | "José, **direita**" / "José, **esquerda**" | Anda para o lado 1,5 s |
 | "José, **gira**" | Gira no lugar uma volta |
+| "José, **me siga**" | Trava na pessoa do centro da câmera e anda atrás dela (só com `--seguir`, [seção 10](#10-seguir-uma-pessoa-josé-me-siga)). "Pare" larga |
 | **"Pare"** / **"Para"** | Para na hora (vale sozinho, sem "José"; só se for a única palavra) |
 | "José, **história**" | Conta histórias ("próxima", "volta", "para") |
 | "José, **conversa**" | Conversa livre com o Gemini ("voltar" sai). Precisa de internet e da `GEMINI_API_KEY` ([voz/README.md](voz/README.md)) |
@@ -180,7 +182,59 @@ Como ler o que o robô faz:
 
 Ao **trocar de direção** com o robô andando, ele freia antes de virar, e o tempo é **proporcional à velocidade**: 0,4 s com o motor mais exigido em PWM 100 (0,2 s em PWM 50). Antes era 1 s fixo. Fim de comando e soltar o botão no celular continuam freando em 1 s; parada de emergência corta na hora.
 
-## 10. Desligar
+## 10. Seguir uma pessoa ("José, me siga")
+
+O robô reconhece a pessoa com o projeto **verpessoa** (YOLO + rastreamento + reconhecimento pela aparência), que
+roda num processo separado. Ele reconhece a mesma pessoa **de frente e de costas** e, se ela sair da imagem e voltar,
+reencontra pela aparência, sem trocar por outra pessoa parecida.
+
+**Primeira vez** (uma vez por máquina): o verpessoa fica **ao lado** desta pasta (`~/verpessoa` junto de
+`~/ras-2.0`, ou `~/Documents/verpessoa`; outro lugar: `RAS_VERPESSOA_DIR=/caminho`). Nele, siga o README dele para
+criar o `.venv` e baixar os modelos (o verpessoa precisa de **Python 3.12 ou mais novo**; o `prepare_model_assets.py`
+grava no manifesto as versões instaladas nesta máquina):
+
+```bash
+cd ~/verpessoa
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install torch==2.6.0+cpu torchvision==0.21.0+cpu --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -e '.[inference]'
+.venv/bin/python tools/prepare_model_assets.py
+```
+
+**Rodar:**
+
+```bash
+cd ~/ras-2.0
+./start.sh --seguir --voz
+```
+
+O terminal mostra `✓ verpessoa conectado` depois de alguns segundos (carregando os modelos).
+
+1. Abra a tela **http://localhost:8080/pessoa** (ou o card **Ver pessoa** no painel, botão *Tela cheia*). Caixa
+   **amarela** = pessoas que ele vê; **verde** = a pessoa travada. A linha tracejada é o centro.
+2. Fique **de frente para a câmera, perto da linha do centro**, e diga **"José, me siga"** (ou aperte **Me siga**).
+   O robô trava em quem está mais perto do centro.
+3. Ele **vira para a pessoa** (em pequenos giros, conferindo a imagem entre eles) e **anda até ficar a ~1,2 m**. Se
+   ela se afastar, ele vai atrás; se ela sair pela lateral da imagem, ele gira um pouco para aquele lado procurando.
+4. Para parar: **"pare"**, **"José, para de me seguir"**, o botão **Parar de seguir**, o **PARAR**, ou qualquer
+   comando manual. Se ficar **60 s sem ver a pessoa**, ele larga e é preciso pedir de novo.
+
+**Primeiro teste:** use **Só travar** (trava e mostra, sem andar) para conferir que a caixa verde fica em você ao
+virar de costas, sair e voltar. Depois teste o **Me siga** com o robô no chão, em espaço livre, e alguém no PARAR.
+
+Ajustes (no `./start.sh`, vão para o backend):
+
+| Opção | Padrão | Quando mexer |
+|-------|--------|--------------|
+| `--follow-distance 1.5` | 1,2 m | Distância em que o robô para da pessoa |
+| `--follow-turn-rate 60` | 90 °/s | Quantos graus o robô gira por segundo no nível 60. Se ele **passa do ponto** e fica virando de um lado para o outro, diminua; se vira **pouco** de cada vez, aumente |
+| `--follow-camera realsense` | C270 + LiDAR | Usar a D435 (a distância vem da profundidade, mais confiável que o LiDAR) |
+| `--camera-height-above-lidar 0.3` | 0 | Altura da câmera acima do LiDAR (m), para os pontos do LiDAR caírem certo na imagem |
+
+Segurança: ele **para** se a imagem atrasar mais de 1 s (o verpessoa travou ou caiu), se algo estiver a menos de
+0,45 m à frente no LiDAR, se não souber a distância (só gira) ou se a pessoa travada não estiver confirmada.
+
+## 11. Desligar
 
 `Ctrl+C` no terminal do `start.sh`. Os motores recebem a ordem de parar, e o backend, o painel e o José fecham juntos. Depois desligue a bateria.
 
@@ -204,6 +258,10 @@ Ao **trocar de direção** com o robô andando, ele freia antes de virar, e o te
 | José não entende | Fale perto do microfone e espere o rosto mudar depois de "José". A transcrição aparece no canto superior esquerdo do rosto |
 | Rosto diz "José não está respondendo" | O `jose.py` fechou: veja o erro no terminal |
 | Porta 8080, 8090 ou 8765 em uso | Já tem outro `start.sh` rodando: feche-o (`Ctrl+C`) ou `pkill -f start.sh` |
+| "Seguir pessoa indisponível" / "verpessoa não está rodando" | Rode com `./start.sh --seguir`; se ele não achar o projeto, `RAS_VERPESSOA_DIR=/caminho/do/verpessoa ./start.sh --seguir` |
+| `faltam os modelos` ao usar `--seguir` | No verpessoa: `.venv/bin/python tools/prepare_model_assets.py` |
+| "Ninguém para seguir" | Fique de frente para a câmera, perto da linha do centro, a uns 1-3 m |
+| Seguindo, mas não anda ("sem distância") | O LiDAR não pegou a pessoa: confira o radar (`--lidar-offset`) ou use `--follow-camera realsense` |
 | Robô gira demais ou de menos na meia volta | Ajuste os tempos em `VOICE_MOVES` em `backend/robot_autonomous_control.py` |
 
 Para conferir que nada quebrou depois de mexer no código: `./test.sh` (não precisa do robô).

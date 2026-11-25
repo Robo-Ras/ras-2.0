@@ -508,7 +508,8 @@ class SimServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.world.wheels, (0, 0, 0))
             await c.send(type='voice_command', command='me_segue', text='me segue')
             ack = await c.wait_for('voice_command', lambda m: m['command'] == 'me_segue')
-            self.assertEqual(ack['status'], 'not_implemented')
+            self.assertEqual(ack['status'], 'no_follower')  # sem o verpessoa rodando não tem quem reconheça a pessoa
+            self.assertEqual(self.world.wheels, (0, 0, 0))
 
 
 if __name__ == '__main__':

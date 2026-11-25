@@ -5,7 +5,7 @@
 
   "ignorar": [
     "vai", "vá", "va", "ir", "ande", "anda", "andar", "pra", "pro", "a", "à", "o", "um", "uma", "por", "favor",
-    "agora", "então", "entao", "pode", "aí", "ai", "e", "de", "do", "da", "na", "no", "em", "unk"
+    "agora", "então", "entao", "pode", "aí", "ai", "e", "de", "do", "da", "na", "no", "em", "me", "unk"
   ],
 
   "comandos": {
@@ -28,6 +28,11 @@
     "gira": {
       "rotulo": "Gira",
       "palavras": ["gira", "girar", "gire", "giro", "jira", "guira", "gíra", "dira", "dirá", "roda", "rodar", "rode"]
+    },
+    "me_segue": {
+      "rotulo": "Me Segue",
+      "palavras": ["siga", "segue", "seguir", "sigam", "segui", "sigua", "sega", "seguindo", "acompanha", "acompanhe", "acompanhar"],
+      "_obs": "trava na pessoa mais perto do centro da câmera e anda atrás dela (precisa do verpessoa: ./start.sh --seguir). 'para de seguir' é parar"
     },
     "parar": {
       "rotulo": "Parar",
@@ -66,6 +71,13 @@
     ["jome frente", "frente"],
     ["José, conversa", "conversa"],
     ["José, história", "historia"],
+    ["José, me siga", "me_segue"],
+    ["José, me segue", "me_segue"],
+    ["José, siga-me", "me_segue"],
+    ["José, me acompanha", "me_segue"],
+    ["José, para de me seguir", "parar"],
+    ["José, pare de seguir", "parar"],
+    ["me siga", null],
     ["frente", null],
     ["tem uma pessoa na frente da porta", null],
     ["vire na próxima direita", null],

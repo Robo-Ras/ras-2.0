@@ -42,6 +42,7 @@ Na primeira vez o script instala as dependências do frontend (`npm ci`). O Pyth
 | `--realsense off` | Ignorar a D435 |
 | `--no-browser` | Não abrir o navegador |
 | `--voz` | Assistente de voz José; rosto em http://localhost:8090 ([voz/README.md](voz/README.md)) |
+| `--seguir` | "José, me siga": reconhecimento de pessoas pelo projeto [verpessoa](COMO_RODAR.md#10-seguir-uma-pessoa-josé-me-siga); tela em http://localhost:8080/pessoa |
 
 Todas: `./start.sh --help`.
 
@@ -74,6 +75,8 @@ autônomo e o YOLO normalmente.
 | `backend/sensors.py` | C270 (OpenCV), D435 (librealsense), LiDAR LD06 e RPLIDAR |
 | `backend/simulator.py` | Mundo simulado, Arduino virtual, LiDAR e câmera sintéticos |
 | `backend/robot_tracking_system.py` | YOLO + filtro de Kalman; distância pela D435 ou pelo LiDAR |
+| `backend/person_follow.py` | "Me siga": controlador e conversa com o verpessoa (pessoa travada, de frente e de costas) |
+| `frontend/src/pages/VerPessoa.tsx` | Tela "Ver pessoa" (`/pessoa`) |
 | `frontend/src/pages/Index.tsx` | Painel principal |
 | `frontend/src/pages/TabletStatus.tsx` | Tela do tablet |
 | `frontend/src/components/Lidar2DView.tsx` | Mapa de pontos do LiDAR 2D |
@@ -94,6 +97,15 @@ A cada 100 ms o backend junta os obstáculos de todos os sensores (LiDAR 2D, D43
 2. Senão anda para frente; a cada ~1,5 s gira um pouco para observar ao redor
 
 Parâmetros em `AutonomousNavigator` e `ObstacleDetector` (`backend/robot_autonomous_control.py`).
+
+## Seguir uma pessoa ("José, me siga")
+
+Com `./start.sh --seguir`, o projeto **verpessoa** (YOLO + ByteTrack + OSNet ReID) reconhece as pessoas na câmera e
+trava na que estiver mais perto do centro quando alguém diz **"José, me siga"** (ou aperta *Me siga* no painel ou na
+tela `/pessoa`). Ele reconhece a mesma pessoa de frente e de costas; o backend vira o robô para ela em pequenos giros e
+anda até ~1,2 m, parando sozinho com obstáculo, imagem atrasada ou pessoa perdida. "Pare" larga a pessoa.
+Passo a passo e ajustes: [COMO_RODAR.md](COMO_RODAR.md#10-seguir-uma-pessoa-josé-me-siga); detalhes:
+[DOCUMENTACAO.md](DOCUMENTACAO.md#16-seguir-uma-pessoa-josé-me-siga).
 
 ## Instalação em outra máquina
 

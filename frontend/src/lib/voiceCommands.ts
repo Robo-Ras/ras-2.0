@@ -114,7 +114,8 @@ const firstCommand = (list: string[]): ['comando' | 'pedido', string] | null => 
   const found = list.map((word) => ({ word, hit: lookup(word) })).filter((x) => x.hit);
   for (let n = 0; n < found.length; n++) {
     const [, id] = found[n].hit!;
-    const restHasCommand = found.slice(n + 1).some((x) => x.hit![1] !== 'parar');
+    // "para de (me) seguir" é parar: o "para" só é preposição antes de uma direção ("vai para frente")
+    const restHasCommand = found.slice(n + 1).some((x) => x.hit![1] !== 'parar' && x.hit![1] !== 'me_segue');
     if (id === 'parar' && ambiguous.has(found[n].word) && restHasCommand) continue; // "vai para frente"
     return found[n].hit!;
   }

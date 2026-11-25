@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import DirectionalControl from "@/components/DirectionalControl";
 import MotorSpeedControl from "@/components/MotorSpeedControl";
 import VoiceControl from "@/components/VoiceControl";
@@ -18,6 +18,18 @@ import { useSensorToggles } from "@/lib/useSensorToggles";
 import type { VoiceCommandEvent, VoiceCommandId } from "@/lib/voiceCommands";
 import type { DriveKey } from "@/lib/drive";
 import { CalibrationCard, type Calibration } from "@/components/CalibrationCard";
+import { PersonFollowCard } from "@/components/PersonFollowCard";
+import { followEventToast, usePersonFollow, type FollowStatus } from "@/lib/personFollow";
+
+// Mostrar a imagem do "Ver pessoa" no painel (liga a percepção do verpessoa mesmo sem seguir ninguém)
+const FOLLOW_VIEW_KEY = "ras-ver-pessoa";
+const loadFollowView = () => {
+  try {
+    return localStorage.getItem(FOLLOW_VIEW_KEY) !== "0";
+  } catch {
+    return true;
+  }
+};
 
 const Index = () => {
   const [lastCommand, setLastCommand] = useState<string>("");
@@ -43,6 +55,20 @@ const Index = () => {
   const { enabled: show, setSensor } = useSensorToggles();
   const wsRef = useRef<WebSocket | null>(null);
   const { toast } = useToast();
+  const [followView, setFollowView] = useState(loadFollowView);
+  const followViewRef = useRef(followView);
+  followViewRef.current = followView;
+  const onFollowStatus = useCallback(
+    (status: FollowStatus) => {
+      if (status.initial) return;
+      const message = followEventToast(status);
+      if (message) toast(message);
+    },
+    [toast],
+  );
+  const { follow, image: followImage, follower, handle: handleFollow } = usePersonFollow(onFollowStatus);
+  const handleFollowRef = useRef(handleFollow);
+  handleFollowRef.current = handleFollow;
 
   // WebSocket connection
   useEffect(() => {
@@ -54,6 +80,7 @@ const Index = () => {
       ws.onopen = () => {
         console.log('✓✓✓ CONECTADO ao servidor Python com sucesso!');
         setIsConnected(true);
+        if (followViewRef.current) ws.send(JSON.stringify({ type: 'follow_view', enabled: true }));
         toast({
           title: "Conectado",
           description: "Conexão estabelecida com o sistema de sensores",
@@ -63,6 +90,7 @@ const Index = () => {
       ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
         console.log('📩 Mensagem recebida do servidor:', data.type);
+        handleFollowRef.current(data); // "Ver pessoa": follow_status e person_follow/follow_image do sensor_data
         
         if (data.type === 'sensor_data') {
           // Imagens: C270 (frontal) e RealSense D435
@@ -243,6 +271,30 @@ const Index = () => {
       }));
     }
   };
+
+  const handleFollowStart = (move: boolean) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'follow', action: 'start', move }));
+    }
+  };
+
+  const handleFollowStop = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'follow', action: 'stop' }));
+    }
+  };
+
+  const handleFollowView = (enabled: boolean) => {
+    setFollowView(enabled);
+    try {
+      localStorage.setItem(FOLLOW_VIEW_KEY, enabled ? "1" : "0");
+    } catch {
+      // sem localStorage: vale só nesta aba
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'follow_view', enabled }));
+    }
+  };
   
   const handleEmergencyStop = () => {
     handleSendCommand(0, 0, 0);
@@ -310,6 +362,16 @@ const Index = () => {
                 d435Enabled={show.d435}
                 onC270Change={(v) => setSensor("c270", v)}
                 onD435Change={(v) => setSensor("d435", v)}
+              />
+              <PersonFollowCard
+                follow={follow}
+                image={followImage}
+                follower={follower}
+                connected={isConnected}
+                view={followView}
+                onViewChange={handleFollowView}
+                onStart={handleFollowStart}
+                onStop={handleFollowStop}
               />
             </div>
             <ObstaclePanel

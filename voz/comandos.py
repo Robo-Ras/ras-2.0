@@ -84,11 +84,14 @@ DICIONARIO = carregar()
 
 
 def _primeiro_comando(palavras: list, dic: Dicionario):
-    """Primeira palavra de comando/pedido da lista; "para" só conta como parar se nada mais vem depois."""
+    """Primeira palavra de comando/pedido da lista; "para" só conta como parar se nada mais vem depois.
+
+    Exceção: "para de (me) seguir" é parar (o "para" só é preposição antes de uma direção: "vai para frente").
+    """
     achados = [(i, dic.buscar(p), p) for i, p in enumerate(palavras)]
     achados = [(i, a, p) for i, a, p in achados if a]
     for n, (i, (tipo, id_), palavra) in enumerate(achados):
-        resto_tem_comando = any(a[1] != "parar" for _, a, _ in achados[n + 1:])
+        resto_tem_comando = any(a[1] not in ("parar", "me_segue") for _, a, _ in achados[n + 1:])
         if id_ == "parar" and palavra in dic.ambiguas and resto_tem_comando:
             continue  # "vai para frente": o "para" é preposição
         return tipo, id_
