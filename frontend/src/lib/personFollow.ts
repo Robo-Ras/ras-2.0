@@ -40,7 +40,8 @@ export interface PersonFollow {
   frame_id?: number;
   width?: number;
   height?: number;
-  params?: { desired_distance: number };
+  params?: { desired_distance: number; min_person_distance?: number };
+  clearance?: number | null; // m: a pessoa (ou coisa na frente dela) mais perto, na última decisão
 }
 
 export interface FollowStatus {

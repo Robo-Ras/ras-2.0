@@ -743,12 +743,32 @@ quadros por segundo, e um quadro nunca fica esperando na fila.
 | De frente, mais longe que `--follow-distance` + 0,25 m | Anda para frente (nível 60, até 80 quando longe) até `--follow-distance` (1,2 m) |
 | Sem distância medida | Só gira para ela; não avança |
 | Algo no corredor à frente a menos de 0,45 m (LiDAR/D435) | Não anda |
+| Qualquer pessoa na imagem (a seguida ou outra) a menos de `--follow-min-distance` + 0,1 m | Não anda (zona de 1 m, abaixo) |
 | Observação com mais de 1 s (verpessoa travou/caiu) | Para |
 | Perdeu a pessoa pela borda da imagem | Procura girando de 30° em 30° para aquele lado, até 180°, e espera |
 | `LOST`, "pare", PARAR, controle manual, modo autônomo | Larga a pessoa e para |
 
 Os pulsos existem porque a imagem chega atrasada (~0,1-0,3 s): girar direto olhando uma imagem velha faz o robô
 passar do ponto e ficar oscilando.
+
+#### Zona de 1 m em volta das pessoas
+
+O robô nunca anda para frente se isso o deixar a menos de `--follow-min-distance` (1 m) + 0,1 m de folga de
+**qualquer** pessoa que o verpessoa detectou no quadro, e não só da seguida. Para cada caixa de pessoa a
+distância usada é a **menor** entre:
+
+1. a do verpessoa (LiDAR ou profundidade da D435 no quadro analisado), menos o quanto o robô andou desde a foto
+   (`--follow-speed`);
+2. a do LiDAR **desta volta do loop** (10 Hz, sem o atraso da inferência) na faixa de ângulos da caixa ±4°;
+3. sem nenhuma das duas, uma estimativa pela altura da caixa (pessoa de 1,7 m). Caixa cortada embaixo (pés fora
+   da imagem) conta como pessoa encostada: não anda até o LiDAR ou a profundidade medirem.
+
+Se o LiDAR vê algo bem mais perto (0,5 m) do que a pessoa seguida dentro da caixa dela, é outra coisa ou outra
+pessoa **entre** os dois: entra na zona do mesmo jeito. Se a pessoa vem até o robô, ele não recua, só fica parado.
+A tela Ver pessoa mostra a distância da pessoa mais perto.
+
+Limite: só conta quem a câmera vê (~60° à frente). Como o robô só anda para frente, quem está no caminho dele está
+na imagem; alguém que chegue pelo lado, fora da câmera, só é parado pela trava geral do corredor (0,45 m).
 
 ### Ligar
 
@@ -763,6 +783,8 @@ e baixe os modelos como no README dele (`python tools/prepare_model_assets.py`).
 |------------------|--------|----------|
 | `--follow-camera` | `auto` | `auto`/`camera`: a C270 com o LiDAR; `realsense`: a D435 com a profundidade |
 | `--follow-distance` | `1.2` | Distância (m) em que o robô para |
+| `--follow-min-distance` | `1.0` | Nunca chega mais perto que isso (m) de nenhuma pessoa |
+| `--follow-speed` | `0.25` (no `--sim`, o do simulador) | m/s para frente no nível 80, para descontar o atraso da imagem |
 | `--follow-turn-rate` | `90` (no `--sim`, o do simulador) | Graus/s que o robô gira no nível 60 |
 | `--camera-height-above-lidar` | `0` | Altura (m) da câmera acima do plano do LiDAR |
 | `--camera-forward-of-lidar` | `0` | Quanto (m) a câmera está à frente do LiDAR |

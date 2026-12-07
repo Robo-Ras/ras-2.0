@@ -42,7 +42,10 @@ export const PersonFollowControls = ({ follow, follower, connected, onStart, onS
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Stat label="Distância" value={distance != null ? formatMeters(distance) : follow?.confirmed ? "sem medida" : "—"} />
         <Stat label="Ângulo" value={bearing != null ? `${bearing > 0 ? "←" : bearing < 0 ? "→" : ""} ${Math.abs(bearing)}°` : "—"} />
-        <Stat label="Pessoas" value={String(follow?.candidates?.length ?? 0)} />
+        <Stat
+          label="Pessoa mais perto"
+          value={follow?.clearance != null ? formatMeters(follow.clearance) : `${follow?.candidates?.length ?? 0} na imagem`}
+        />
         <Stat label="Quadros/s" value={follow?.fps != null ? String(follow.fps).replace(".", ",") : "—"} />
       </div>
       <div
@@ -74,7 +77,8 @@ export const PersonFollowControls = ({ follow, follower, connected, onStart, onS
       <p className="text-xs text-muted-foreground">
         &quot;Me siga&quot; (ou &quot;José, me siga&quot;) trava na pessoa mais perto da linha do centro e anda atrás dela até ~
         {formatMeters(follow?.params?.desired_distance ?? 1.2)}. &quot;Só travar&quot; mostra quem está travado sem mover o robô.
-        &quot;Pare&quot;, PARAR ou qualquer comando manual largam a pessoa.
+        Nunca chega a menos de {formatMeters(follow?.params?.min_person_distance ?? 1)} de nenhuma pessoa (câmera +
+        LiDAR). &quot;Pare&quot;, PARAR ou qualquer comando manual largam a pessoa.
       </p>
     </div>
   );

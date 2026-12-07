@@ -15,7 +15,11 @@ Travas (as mesmas ideias do perfil Nav2 do verpessoa, adaptadas a este robô sem
   - observação mais velha que `max_age_s` (inferência travou, processo caiu): para;
   - pessoa não confirmada (perdida, procurando, outra pessoa parecida): não anda para frente;
   - algo no corredor à frente a menos de `stop_distance` (LiDAR/D435): não anda (como o Collision Monitor);
-  - sem distância medida (LiDAR não pegou a pessoa): só gira para ela, não avança.
+  - sem distância medida (LiDAR não pegou a pessoa): só gira para ela, não avança;
+  - zona de 1 m: nunca anda para frente se isso deixar o robô a menos de `min_person_distance` de QUALQUER pessoa
+    (a seguida ou outra que apareça na imagem). Veja `people_in_view`: a distância de cada pessoa é a menor entre
+    a do verpessoa (LiDAR/D435 no quadro analisado, descontando o que o robô andou desde a foto) e a do LiDAR
+    ATUAL na faixa de ângulos da caixa dela; sem nenhuma medida, estima pelo tamanho da caixa.
 
 Como a percepção roda a ~2-5 quadros/s na CPU, o giro é feito em PULSOS: gira o ângulo estimado, para, espera uma
 imagem tirada DEPOIS de parar e só então corrige de novo. Girar direto com imagem atrasada faz o robô passar do ponto.
@@ -59,6 +63,22 @@ class FollowParams:
     search_step_deg: float = 30.0  # procura: gira de meio em meio campo de visão para o lado em que ela sumiu
     search_max_deg: float = 180.0  # 0 desliga a procura
     search_edge_deg: float = 15.0  # só procura se ela sumiu pela borda da imagem (|ângulo| maior que isso)
+    # Zona de segurança em volta de pessoas (a seguida e qualquer outra)
+    min_person_distance: float = 1.0  # m: nunca chega mais perto que isso de nenhuma pessoa
+    person_margin: float = 0.1  # m: folga para frear e para o erro da medida
+    forward_speed_m_s: float = 0.25  # m/s no forward_level_max (estimativa; maior = mais conservador)
+    person_height_m: float = 1.7  # pessoa sem distância medida: estimativa pela altura da caixa
+    lidar_window_margin_deg: float = 4.0  # folga nos lados da caixa ao procurar a pessoa no LiDAR atual
+    in_front_gap_m: float = 0.5  # LiDAR na caixa da pessoa seguida mais perto que a visão menos isso: é outra
+    #                              coisa (ou pessoa) entre o robô e ela, não ela
+
+    def __post_init__(self):
+        # A distância em que o robô para nunca pode ficar dentro da zona de segurança
+        self.desired_distance = max(self.desired_distance, self.person_limit)
+
+    @property
+    def person_limit(self):
+        return self.min_person_distance + self.person_margin
 
 
 class FollowObservation:
@@ -104,6 +124,9 @@ class FollowController:
         self.search_direction = None
         self.search_left = 0.0  # graus que ainda pode girar procurando
         self.approaching = False  # histerese: andando até chegar na distância
+        self.forward_since = None  # quando começou a andar para frente (para descontar o atraso da imagem)
+        self.forward_level = 0
+        self.clearance = None  # a pessoa mais perto (m) na última decisão, para a tela
 
     def _turn(self, now, direction, degrees, reason):
         pulse = min(self.p.max_pulse_s, max(self.p.min_pulse_s, degrees / self.p.turn_rate_deg_s))
@@ -112,8 +135,27 @@ class FollowController:
         self.approaching = False
         return direction, self.p.turn_level, reason
 
-    def decide(self, now, obs, path_distance=None):
+    def decide(self, now, obs, path_distance=None, people=None):
+        """`people`: pessoas na imagem (`people_in_view`), para a zona de `min_person_distance`."""
+        result = self._decide(now, obs, path_distance, people)
+        if result[0] == 'forward':
+            if self.forward_since is None:
+                self.forward_since = now
+            self.forward_level = result[1]
+        else:
+            self.forward_since = None
+        return result
+
+    def travelled_since(self, now, t):
+        """Quanto (m, no máximo) o robô andou para frente desde o instante `t` (a foto da observação)."""
+        if self.forward_since is None or t is None:
+            return 0.0
+        speed = self.p.forward_speed_m_s * self.forward_level / max(1, self.p.forward_level_max)
+        return speed * max(0.0, now - max(t, self.forward_since))
+
+    def _decide(self, now, obs, path_distance, people):
         p = self.p
+        self.clearance = None
         # 1) pulso de giro: termina primeiro, depois espera uma imagem nova
         if self.turn_direction is not None:
             if now < self.turn_until:
@@ -150,14 +192,40 @@ class FollowController:
             direction = 'rotate_left' if bearing > 0 else 'rotate_right'
             return self._turn(now, direction, math.degrees(abs(bearing)), 'virando para a pessoa')
 
-        # 5) depois chegar até a distância desejada
+        # 5) depois chegar até a distância desejada, sem entrar na zona de nenhuma pessoa
+        travel = self.travelled_since(now, obs.capture_t)
+        if distance is not None:
+            distance -= travel
+        others = []  # (distância, o quê)
+        for person in people or ():
+            if person.get('target'):
+                seen = person['distance'] - travel if person.get('distance') is not None else None
+                lidar = person.get('lidar_now')
+                if seen is not None and lidar is not None and lidar < seen - p.in_front_gap_m:
+                    others.append((lidar, 'algo entre o robô e a pessoa'))
+                    lidar = None
+                for d in (seen, lidar):
+                    if d is not None:
+                        distance = d if distance is None else min(distance, d)
+            else:
+                d = person_clearance(person, travel)
+                if d is not None:
+                    others.append((d, 'outra pessoa'))
         if distance is None:
             self.approaching = False
             return STOP, 0, 'sem distância (LiDAR não pegou a pessoa)'
+        nearest = min(others, default=None)
+        self.clearance = min(distance, nearest[0]) if nearest else distance
+        if distance <= p.person_limit:
+            self.approaching = False
+            return STOP, 0, f'pessoa a {distance:.2f} m (mínimo {p.min_person_distance:.1f} m)'
         start = p.desired_distance + (0.0 if self.approaching else p.distance_tolerance)
         if distance <= start:
             self.approaching = False
             return STOP, 0, 'na distância'
+        if nearest and nearest[0] <= p.person_limit:
+            self.approaching = False
+            return STOP, 0, f'{nearest[1]} a {nearest[0]:.2f} m (mínimo {p.min_person_distance:.1f} m)'
         if path_distance is not None and path_distance < p.stop_distance:
             self.approaching = False
             return STOP, 0, 'obstáculo à frente'
@@ -178,6 +246,74 @@ class FollowController:
         step = min(p.search_step_deg, self.search_left)
         self.search_left -= step
         return self._turn(now, self.search_direction, step, 'procurando')
+
+
+# ---------------------------------------------------------------------------
+# Pessoas na imagem (zona de segurança)
+# ---------------------------------------------------------------------------
+
+def person_clearance(person, travel=0.0):
+    """Distância (m) de uma pessoa agora: a menor entre a da visão (menos o que o robô andou desde a foto) e a
+    do LiDAR atual na faixa da caixa. None se não há nenhuma."""
+    values = []
+    if person.get('distance') is not None:
+        values.append(person['distance'] - travel)
+    if person.get('lidar_now') is not None:
+        values.append(person['lidar_now'])
+    return min(values) if values else None
+
+
+def box_distance(box, intrinsics, height, person_height_m):
+    """Distância estimada pela altura da caixa (pinhole). Caixa cortada embaixo (pés fora da imagem) = pessoa
+    perto da câmera: 0, para não andar até confirmar com o LiDAR ou a profundidade."""
+    x1, y1, x2, y2 = box
+    if y2 >= height - 2:
+        return 0.0, 'caixa cortada'
+    pixels = max(1.0, y2 - y1)
+    estimate = intrinsics['fy'] * person_height_m / pixels
+    if y1 <= 2:  # cabeça fora da imagem: a pessoa é maior que a caixa, então está mais perto que isso
+        estimate *= 0.8
+    return estimate, 'tamanho da caixa'
+
+
+def people_in_view(raw, intrinsics, height, scan=None, params=None):
+    """Todas as pessoas que o verpessoa viu no quadro (a travada e as outras), no referencial do robô:
+    [{bearing, left, right (rad, positivo = esquerda), distance, source, lidar_now, target, track_id}].
+
+    `scan`: o LiDAR desta volta do loop (mais novo que a imagem). Dentro da faixa de ângulos da caixa, o ponto
+    mais perto: as pernas da pessoa, ou algo entre ela e o robô (aí o robô para antes, o que é seguro).
+    """
+    p = params or FollowParams()
+    boxes = []
+    for candidate in raw.get('candidates') or []:
+        if isinstance(candidate, dict) and len(candidate.get('bbox') or ()) == 4:
+            boxes.append((candidate['bbox'], _finite(candidate.get('distance_m')), bool(candidate.get('target')),
+                          candidate.get('track_id')))
+    target = raw.get('target') or {}
+    if raw.get('confirmed') and len(target.get('bbox') or ()) == 4 and not any(b[2] for b in boxes):
+        boxes.append((target['bbox'], _finite(target.get('distance_m')), True, raw.get('track_id')))
+
+    margin = math.radians(p.lidar_window_margin_deg)
+    if scan is not None:
+        angles, ranges = scan
+        valid = (ranges > 0.05) & np.isfinite(ranges)
+        angles, ranges = angles[valid], ranges[valid]
+    people = []
+    for box, distance, is_target, track_id in boxes:
+        x1, _, x2, _ = (float(v) for v in box)
+        left = math.atan2(intrinsics['cx'] - x1, intrinsics['fx'])
+        right = math.atan2(intrinsics['cx'] - x2, intrinsics['fx'])
+        source = 'medida'
+        if distance is None:
+            distance, source = box_distance(box, intrinsics, height, p.person_height_m)
+        person = {'bearing': (left + right) / 2, 'left': left, 'right': right, 'distance': distance,
+                  'source': source, 'lidar_now': None, 'target': is_target, 'track_id': track_id}
+        if scan is not None:
+            sel = ranges[(angles <= left + margin) & (angles >= right - margin)]
+            if sel.size:
+                person['lidar_now'] = float(sel.min())
+        people.append(person)
+    return people
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +439,7 @@ class FollowSession:
         lidar = scan_for_camera(scan, half_fov)
         if lidar is not None:
             message['scan'] = lidar
-        self.frames[frame_id] = (jpeg, width, height)
+        self.frames[frame_id] = (jpeg, width, height, intrinsics)
         while len(self.frames) > self.FRAMES_KEPT:
             self.frames.popitem(last=False)
         return message
@@ -336,6 +472,14 @@ class FollowSession:
                 answered.append((request, result))
         return answered
 
+    def people(self, scan=None):
+        """Pessoas do último quadro analisado (`people_in_view`), com o LiDAR desta volta do loop."""
+        obs = self.observation
+        stored = self.frames.get(obs.frame_id) if obs is not None else None
+        if stored is None or obs.capture_t is None:
+            return []
+        return people_in_view(obs.raw, stored[3], stored[2], scan, self.params)
+
     def fps(self):
         if len(self.frame_times) < 2:
             return None
@@ -354,7 +498,8 @@ class FollowSession:
     def ui_block(self, now):
         """Resumo para a tela 'Ver pessoa' (vai no sensor_data) e, se houver quadro novo, a imagem dele."""
         block = {'follower': self.connected, 'enabled': self.enabled, 'move': self.move,
-                 'action': dict(self.action), 'fps': self.fps(), 'params': asdict(self.params)}
+                 'action': dict(self.action), 'fps': self.fps(), 'params': asdict(self.params),
+                 'clearance': self.controller.clearance}
         obs = self.observation
         image = None
         if obs is not None:

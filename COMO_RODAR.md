@@ -226,7 +226,9 @@ Ajustes (no `./start.sh`, vão para o backend):
 
 | Opção | Padrão | Quando mexer |
 |-------|--------|--------------|
-| `--follow-distance 1.5` | 1,2 m | Distância em que o robô para da pessoa |
+| `--follow-distance 1.5` | 1,2 m | Distância em que o robô para da pessoa (nunca menos que `--follow-min-distance` + 0,1 m) |
+| `--follow-min-distance 1.2` | 1 m | O robô nunca chega mais perto que isso de **nenhuma** pessoa, a seguida ou outra |
+| `--follow-speed 0.3` | 0,25 m/s | Quanto o robô anda por segundo no nível 80. Serve para descontar o atraso da imagem: se ele para **perto demais**, aumente |
 | `--follow-turn-rate 60` | 90 °/s | Quantos graus o robô gira por segundo no nível 60. Se ele **passa do ponto** e fica virando de um lado para o outro, diminua; se vira **pouco** de cada vez, aumente |
 | `--follow-camera realsense` | C270 + LiDAR | Usar a D435 (a distância vem da profundidade, mais confiável que o LiDAR) |
 | `--camera-height-above-lidar 0.3` | 0 | Altura da câmera acima do LiDAR (m), para os pontos do LiDAR caírem certo na imagem |

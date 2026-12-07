@@ -1211,13 +1211,13 @@ class WebSocketServer:
         print(f"👣 Parou de seguir ({event})")
         await self.send_to_all(self.follow.status_message(event, **extra))
 
-    def follow_step(self, message):
-        """Uma decisão do controlador (10 Hz) com os obstáculos desta volta do loop"""
+    def follow_step(self, message, scan=None):
+        """Uma decisão do controlador (10 Hz) com os obstáculos e o LiDAR desta volta do loop"""
         now = time.monotonic()
         obstacles = merge_obstacles(message.get('ground_obstacles'), message.get('height_obstacles'))
         path = obstacles.get('path_distance') if obstacles else None
         controller = self.follow.controller
-        direction, level, reason = controller.decide(now, self.follow.observation, path)
+        direction, level, reason = controller.decide(now, self.follow.observation, path, self.follow.people(scan))
         action = {'direction': direction, 'level': level, 'reason': reason}
         would = person_follow.DIRECTION_LABEL.get(direction, direction)
         if not self.follow.move:
@@ -1285,6 +1285,8 @@ class WebSocketServer:
                 follow_frame = None
             if follow_frame is not None:
                 message['_follow_frame'] = follow_frame
+        if self.follow.enabled:
+            message['_scan'] = scan  # o LiDAR desta volta, para a zona de 1 m em volta das pessoas
 
         ground_obstacles = self.detector.analyze_scan(scan)
         if ground_obstacles:
@@ -1374,6 +1376,7 @@ class WebSocketServer:
                 message.update(await loop.run_in_executor(self.executor, self.perceive))
 
                 follow_frame = message.pop('_follow_frame', None)
+                scan = message.pop('_scan', None)
                 if follow_frame is not None and self.follow.ready and self.follow.ws is not None:
                     self.follow.ready = False  # o próximo só quando ele pedir (follow_ready)
                     await self.send_follower(follow_frame)
@@ -1411,7 +1414,7 @@ class WebSocketServer:
 
                 # SEGUIR PESSOA ("José, me siga")
                 if self.follow.enabled and not self.autonomous_mode:
-                    self.follow_step(message)
+                    self.follow_step(message, scan)
                 if self.follow.connected or self.follow.viewers:
                     block, image = self.follow.ui_block(time.monotonic())
                     message['person_follow'] = block
@@ -1515,7 +1518,7 @@ def build_system(args):
     if lidar is not None and lidar.port and lidar.port != 'SIM':
         robot.reserved_ports.add(lidar.port)
     follow = person_follow.FollowSession(
-        person_follow.FollowParams(desired_distance=args.follow_distance, turn_rate_deg_s=follow_turn_rate(args)),
+        follow_params(args),
         camera=args.follow_camera,
         extrinsics={'camera_height_above_lidar_m': args.camera_height_above_lidar,
                     'camera_forward_of_lidar_m': args.camera_forward_of_lidar},
@@ -1525,6 +1528,26 @@ def build_system(args):
         server.persist_calibration = False  # mexer na calibração do simulador não toca no arquivo do robô
         server.default_calibration = kinematics.Calibration
     return server, world
+
+
+def follow_params(args):
+    params = person_follow.FollowParams(desired_distance=args.follow_distance, turn_rate_deg_s=follow_turn_rate(args),
+                                        min_person_distance=args.follow_min_distance,
+                                        forward_speed_m_s=follow_forward_speed(args))
+    if params.desired_distance > args.follow_distance:
+        print(f"⚠ --follow-distance {args.follow_distance} m fica dentro da zona de segurança: "
+              f"usando {params.desired_distance:.2f} m")
+    return params
+
+
+def follow_forward_speed(args):
+    """m/s andando para frente no nível máximo do 'me siga' (80): o informado, ou o do simulador"""
+    if args.follow_speed:
+        return args.follow_speed
+    if args.sim:
+        from simulator import LEVEL60_LINEAR_SPEED
+        return LEVEL60_LINEAR_SPEED * 80 / 60
+    return person_follow.FollowParams.forward_speed_m_s
 
 
 def follow_turn_rate(args):
@@ -1562,6 +1585,11 @@ def parse_args(argv=None):
                         help="câmera usada para reconhecer a pessoa: auto = a C270 (com o LiDAR), senão a D435 "
                              "(com a profundidade); realsense = sempre a D435")
     follow.add_argument('--follow-distance', type=float, default=1.2, help="distância (m) em que o robô para da pessoa")
+    follow.add_argument('--follow-min-distance', type=float, default=1.0,
+                        help="o robô nunca chega mais perto que isso (m) de nenhuma pessoa, a seguida ou outra")
+    follow.add_argument('--follow-speed', type=float,
+                        help="m/s que o robô anda para frente no nível 80 (padrão: 0,25 no robô, o do simulador no "
+                             "--sim); serve para descontar o atraso da imagem")
     follow.add_argument('--follow-turn-rate', type=float,
                         help="graus/s que o robô gira no nível 60 (padrão: 90 no robô, o do simulador no --sim)")
     follow.add_argument('--camera-height-above-lidar', type=float, default=0.0,

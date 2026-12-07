@@ -92,10 +92,86 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(self.c.decide(t, obs(t - 0.05, bearing_deg=10))[0:3:2], ('stop', 'achei, conferindo'))
         self.assertEqual(self.c.decide(t + 0.3, obs(t + 0.25, bearing_deg=5, distance=2.0))[0], 'forward')
 
+    def test_nunca_chega_a_menos_de_1_m_de_outra_pessoa(self):
+        other = {'target': False, 'distance': 1.05, 'lidar_now': None}
+        direction, _, reason = self.c.decide(5.0, obs(4.9, distance=3.0), people=[other])
+        self.assertEqual(direction, 'stop')
+        self.assertIn('outra pessoa a 1.05 m', reason)
+        # mais longe que 1 m + folga: segue normalmente
+        other['distance'] = 1.5
+        self.assertEqual(self.c.decide(5.1, obs(5.0, distance=3.0), people=[other])[0], 'forward')
+        # o LiDAR atual vê a outra pessoa mais perto do que a imagem (atrasada) dizia
+        other['lidar_now'] = 0.95
+        self.assertEqual(self.c.decide(5.2, obs(5.1, distance=3.0), people=[other])[0], 'stop')
+        self.assertAlmostEqual(self.c.clearance, 0.95)
+
+    def test_pessoa_seguida_mais_perto_pelo_lidar_atual(self):
+        target = {'target': True, 'distance': 2.0, 'lidar_now': 1.02}
+        direction, _, reason = self.c.decide(5.0, obs(4.9, distance=2.0), people=[target])
+        self.assertEqual(direction, 'stop')
+        self.assertIn('pessoa a 1.02 m', reason)
+
+    def test_algo_entre_o_robo_e_a_pessoa_seguida(self):
+        # a visão diz 2,2 m; o LiDAR na mesma direção vê algo a 1,3 m (outra pessoa na frente dela): pode andar
+        target = {'target': True, 'distance': 2.2, 'lidar_now': 1.3}
+        self.assertEqual(self.c.decide(5.0, obs(4.9, distance=2.2), people=[target])[0], 'forward')
+        target['lidar_now'] = 1.05  # ...mas não até entrar na zona dessa outra coisa
+        direction, _, reason = self.c.decide(5.1, obs(5.0, distance=2.2), people=[target])
+        self.assertEqual(direction, 'stop')
+        self.assertIn('algo entre o robô e a pessoa a 1.05 m', reason)
+
+    def test_desconta_o_que_andou_desde_a_foto(self):
+        c = pf.FollowController(pf.FollowParams(forward_speed_m_s=0.5, max_age_s=2.0))
+        self.assertEqual(c.decide(10.0, obs(10.0, distance=1.55))[0], 'forward')
+        # 1 s depois, a mesma foto: andou até ~0,4 m (nível baixo), então ela está a ~1,2 m, não 1,55
+        self.assertGreater(c.travelled_since(11.0, 10.0), 0.3)
+        self.assertEqual(c.decide(11.0, obs(10.0, distance=1.55))[0], 'stop')
+        self.assertEqual(c.travelled_since(11.1, 10.0), 0.0)  # parado: não desconta nada
+
+    def test_distancia_desejada_nunca_dentro_da_zona(self):
+        p = pf.FollowParams(desired_distance=0.6)
+        self.assertAlmostEqual(p.desired_distance, p.min_person_distance + p.person_margin)
+        c = pf.FollowController(p)
+        self.assertEqual(c.decide(1.0, obs(0.9, distance=1.05))[0], 'stop')
+
     def test_sumiu_no_meio_da_imagem_nao_gira(self):
         self.c.decide(1.0, obs(0.9, bearing_deg=3, distance=1.3))
         direction, _, reason = self.c.decide(1.5, obs(1.4, state='TEMPORARILY_LOST', confirmed=False))
         self.assertEqual((direction, reason), ('stop', 'esperando a pessoa voltar'))
+
+
+class PeopleTest(unittest.TestCase):
+    INTR = {'fx': 500.0, 'fy': 500.0, 'cx': 320.0, 'cy': 240.0}
+
+    def test_todas_as_pessoas_com_angulo_e_lidar_atual(self):
+        raw = {'confirmed': True, 'track_id': 3, 'target': {'bbox': [300, 100, 340, 400], 'distance_m': 2.0},
+               'candidates': [
+                   {'track_id': 3, 'bbox': [300, 100, 340, 400], 'distance_m': 2.0, 'target': True},
+                   {'track_id': 7, 'bbox': [20, 120, 100, 380], 'distance_m': None, 'target': False},
+               ]}
+        angles = np.radians(np.arange(-180, 180, 0.5))
+        ranges = np.full(angles.shape, 4.0)
+        ranges[np.abs(angles - math.atan2(320 - 60, 500)) < math.radians(1)] = 1.3  # pernas da outra pessoa
+        people = pf.people_in_view(raw, self.INTR, 480, (angles, ranges))
+        self.assertEqual(len(people), 2)  # a travada não é contada duas vezes
+        target, other = people
+        self.assertTrue(target['target'])
+        self.assertAlmostEqual(target['bearing'], 0.0, places=6)
+        self.assertEqual(target['lidar_now'], 4.0)
+        self.assertGreater(other['bearing'], 0)  # caixa do lado esquerdo da imagem = esquerda do robô
+        self.assertEqual(other['lidar_now'], 1.3)
+        self.assertEqual(other['source'], 'tamanho da caixa')
+        self.assertAlmostEqual(other['distance'], 500 * 1.7 / 260)
+        self.assertEqual(pf.person_clearance(other), 1.3)
+
+    def test_caixa_cortada_embaixo_conta_como_perto(self):
+        distance, source = pf.box_distance([100, 50, 300, 479], self.INTR, 480, 1.7)
+        self.assertEqual((distance, source), (0.0, 'caixa cortada'))
+
+    def test_travada_sem_candidatos_ainda_entra(self):
+        raw = {'confirmed': True, 'target': {'bbox': [300, 100, 340, 400], 'distance_m': 1.8}, 'candidates': []}
+        people = pf.people_in_view(raw, self.INTR, 480)
+        self.assertEqual([(p['target'], p['distance'], p['lidar_now']) for p in people], [(True, 1.8, None)])
 
 
 class FrameTest(unittest.TestCase):
@@ -139,8 +215,9 @@ class FrameTest(unittest.TestCase):
 class FakeFollower:
     """Faz o papel do verpessoa no simulador: a 'pessoa' é o cilindro azul do SimWorld"""
 
-    def __init__(self, world, hfov_deg=60.0, processing_s=0.15, visible=True):
+    def __init__(self, world, hfov_deg=60.0, processing_s=0.15, visible=True, others=()):
         self.world = world
+        self.others = list(others)  # outras pessoas (x, y): aparecem como candidatos, não como alvo
         self.half_fov = math.radians(hfov_deg / 2)
         self.processing_s = processing_s
         self.visible = visible
@@ -150,9 +227,9 @@ class FakeFollower:
         self.generation = 0
         self.locked = False
 
-    def truth(self):
+    def truth(self, person=PERSON):
         x, y, theta = self.world.pose()
-        dx, dy = PERSON[0] - x, PERSON[1] - y
+        dx, dy = person[0] - x, person[1] - y
         bearing = math.atan2(math.sin(math.atan2(dy, dx) - theta), math.cos(math.atan2(dy, dx) - theta))
         return bearing, math.hypot(dx, dy) - PERSON_RADIUS
 
@@ -192,15 +269,24 @@ class FakeFollower:
                 pending.clear()
                 state = ('TRACKING' if in_view else 'SEARCHING') if self.locked else 'NO_TARGET'
                 target = None
+                fx, cx = message['intrinsics']['fx'], message['intrinsics']['cx']
+
+                def box(b):
+                    u = cx - fx * math.tan(b)
+                    return [int(u - 40), 100, int(u + 40), 400]
+                candidates = []
                 if state == 'TRACKING':
-                    fx = message['intrinsics']['fx']
-                    u = message['intrinsics']['cx'] - fx * math.tan(bearing)
-                    target = {'bbox': [int(u - 40), 100, int(u + 40), 400], 'bearing_rad': bearing,
+                    target = {'bbox': box(bearing), 'bearing_rad': bearing,
                               'distance_m': distance, 'distance_source': 'oracle'}
+                    candidates.append({'track_id': 1, 'bbox': target['bbox'], 'distance_m': distance, 'target': True})
+                for i, person in enumerate(self.others):
+                    b, d = self.truth(person)
+                    if abs(b) < self.half_fov:
+                        candidates.append({'track_id': 10 + i, 'bbox': box(b), 'distance_m': d, 'target': False})
                 await ws.send(json.dumps({
                     'type': 'follow_observation', 'frame_id': message['frame_id'], 'capture_ns': message['capture_ns'],
                     'state': state, 'confirmed': state == 'TRACKING', 'target_generation': self.generation or None,
-                    'target': target, 'candidates': [], 'command_results': results, 'processing_ms': 150.0,
+                    'target': target, 'candidates': candidates, 'command_results': results, 'processing_ms': 150.0,
                 }))
                 await ws.send(json.dumps({'type': 'follow_ready'}))
 
@@ -295,7 +381,7 @@ class FollowServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(arrived, f'não chegou: ângulo {bearing:.0f}°, distância {distance:.2f} m, '
                                      f'{self.server.follow.action}')
             self.assertLess(abs(bearing), 15)
-            self.assertGreater(distance, 0.9)
+            self.assertGreater(distance, 1.0)
             self.assertEqual(self.world.collisions, 0)
             data = await c.wait_for('sensor_data', lambda m: 'person_follow' in m)
             block = data['person_follow']
@@ -307,6 +393,31 @@ class FollowServerTest(unittest.IsolatedAsyncioTestCase):
             await c.send(type='voice_command', command='parar', text='pare')
             await c.wait_for('follow_status', lambda m: m.get('event') == 'voice_stop')
             self.assertFalse(self.server.follow.enabled)
+
+    async def test_nao_chega_a_menos_de_1_m_de_outra_pessoa_no_caminho(self):
+        # Outra pessoa entre o robô e a pessoa seguida, um pouco para o lado: o robô para antes de 1 m dela
+        other = (2.65, 1.6)
+        self.world.cylinders.append((other, PERSON_RADIUS, 1.7, (40, 40, 40)))
+        self.world._build_segments()
+        self.world.reset(x=2.9, y=0.2, theta=math.radians(90))
+        follower = await self.start_follower(others=[other])
+        closest = []
+
+        async with self.connect() as ws:
+            c = Client(ws)
+            await c.send(type='voice_command', command='me_segue', text='josé me siga', source='jose')
+            await c.wait_for('follow_status', lambda m: m.get('event') == 'locked')
+            stopped = await self.wait_until(
+                lambda: closest.append(follower.truth(other)[1]) or (
+                    'outra pessoa' in self.server.follow.action['reason'] and self.world.wheels == (0, 0, 0)),
+                timeout=20)
+            self.assertTrue(stopped, f'não parou pela outra pessoa: {self.server.follow.action}')
+            await asyncio.sleep(1.5)  # e continua parado
+            closest.append(follower.truth(other)[1])
+            self.assertEqual(self.world.wheels, (0, 0, 0))
+            self.assertGreater(min(closest), 1.0)
+            self.assertGreater(follower.truth()[1], 1.0)
+            self.assertEqual(self.world.collisions, 0)
 
     async def test_sem_ninguem_na_frente_nao_trava(self):
         await self.start_follower(visible=False)
